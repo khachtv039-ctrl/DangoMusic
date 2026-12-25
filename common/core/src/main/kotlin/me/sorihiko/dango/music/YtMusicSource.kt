@@ -9,13 +9,18 @@ import me.sorihiko.dango.lyrics.LyricsProvider
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.zip.GZIPInputStream
 
 object YtMusicSource : MusicSourceApi {
     override val source = MusicSource.YTMUSIC
 
-    private const val WEB_REMIX_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    private const val VR_UA = "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
-    private const val IOS_UA = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+    private const val WEB_REMIX_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+    private const val VR_UA_165 = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+    private const val VR_UA_171 = "com.google.android.apps.youtube.vr.oculus/1.71.26 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+    private const val TV_UA = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version"
+    private const val TESTSUITE_UA = "com.google.android.youtube/1.9 (Linux; U; Android 11) gzip"
+
+    @Volatile private var cachedVisitorData: String = ""
 
     private val quickLists = listOf(
         Triple(-8001L, "V-Pop Thịnh Hành", "nhac tre viet nam hay nhat"),
@@ -47,7 +52,13 @@ object YtMusicSource : MusicSourceApi {
             addProperty("query", query)
             addProperty("params", "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D")
         }
-        val root = postJson("https://music.youtube.com/youtubei/v1/search?prettyPrint=false", body.toString(), WEB_REMIX_UA, "https://music.youtube.com/")
+        val headers = mapOf(
+            "Origin" to "https://music.youtube.com",
+            "Referer" to "https://music.youtube.com/",
+            "X-YouTube-Client-Name" to "67",
+            "X-YouTube-Client-Version" to "1.20250310.01.00",
+        )
+        val root = postJson("https://music.youtube.com/youtubei/v1/search?prettyPrint=false", body.toString(), WEB_REMIX_UA, headers)
             ?: return emptyList()
         val items = ArrayList<JsonObject>()
         collectRenderers(root, items)
@@ -152,74 +163,215 @@ object YtMusicSource : MusicSourceApi {
         return sec * 1000L
     }
 
-    override fun songUrl(track: NeteaseTrack): NeteaseApi.SongUrl? {
-        return resolveStream(track.nativeId)?.let { NeteaseApi.SongUrl(it.first, false) }
-    }
+    private data class ClientProfile(
+        val label: String,
+        val clientName: String,
+        val clientVersion: String,
+        val clientId: String,
+        val ua: String,
+        val vrDevice: Boolean = false,
+        val embedded: Boolean = false,
+        val androidSdk: Int = 0,
+    )
 
-    internal fun loadAudio(track: NeteaseTrack, active: () -> Boolean): KugouMusicSource.LoadedAudio? {
-        val clients = listOf(
-            Triple("ANDROID_VR", "1.60.19", VR_UA),
-            Triple("IOS", "20.10.4", IOS_UA),
-        )
-        for ((name, ver, ua) in clients) {
-            if (!active()) throw java.util.concurrent.CancellationException()
-            val url = resolveStreamWithClient(track.nativeId, name, ver, ua) ?: continue
-            val bytes = downloadBytes(url, ua) ?: continue
-            if (!active()) throw java.util.concurrent.CancellationException()
-            if (bytes.size >= 10_000 && Mp3Probe.kind(bytes) == "webm-opus") {
-                DangoLogger.info("YT Music audio loaded via {}: {} bytes", name, bytes.size)
-                return KugouMusicSource.LoadedAudio(NeteaseApi.SongUrl(url, false), bytes)
-            }
+    private val playerProfiles = listOf(
+        ClientProfile("VR_165", "ANDROID_VR", "1.65.10", "28", VR_UA_165, vrDevice = true, androidSdk = 32),
+        ClientProfile("VR_171", "ANDROID_VR", "1.71.26", "28", VR_UA_171, vrDevice = true, androidSdk = 32),
+        ClientProfile("TV_EMB", "TVHTML5_SIMPLY_EMBEDDED_PLAYER", "2.0", "85", TV_UA, embedded = true),
+        ClientProfile("TESTSUITE", "ANDROID_TESTSUITE", "1.9", "30", TESTSUITE_UA, androidSdk = 30),
+    )
+
+    private fun visitorData(): String {
+        val existing = cachedVisitorData
+        if (existing.isNotEmpty()) return existing
+        val payload = JsonObject().apply {
+            add("context", JsonObject().apply {
+                add("client", JsonObject().apply {
+                    addProperty("clientName", "WEB")
+                    addProperty("clientVersion", "2.20250310.00.00")
+                })
+            })
         }
-        throw SourceAccessException("Cannot fetch WebM/Opus stream from YouTube Music for this track.")
+        val root = postJson("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false", payload.toString(), WEB_REMIX_UA, emptyMap())
+        val vd = root?.get("responseContext")?.takeIf { it.isJsonObject }?.asJsonObject?.text("visitorData").orEmpty()
+        if (vd.isNotEmpty()) cachedVisitorData = vd
+        return vd
     }
 
-    private fun resolveStream(videoId: String): Pair<String, String>? {
-        resolveStreamWithClient(videoId, "ANDROID_VR", "1.60.19", VR_UA)?.let { return it to VR_UA }
-        resolveStreamWithClient(videoId, "IOS", "20.10.4", IOS_UA)?.let { return it to IOS_UA }
+    override fun songUrl(track: NeteaseTrack): NeteaseApi.SongUrl? {
+        val vd = visitorData()
+        for (p in playerProfiles) {
+            val stream = resolveStreamWithProfile(track.nativeId, p, vd)
+            if (stream != null) return NeteaseApi.SongUrl(stream.first, false)
+        }
         return null
     }
 
-    private fun resolveStreamWithClient(videoId: String, clientName: String, clientVersion: String, ua: String): String? {
+    internal fun loadAudio(track: NeteaseTrack, active: () -> Boolean): KugouMusicSource.LoadedAudio? {
+        val vd = visitorData()
+        val reasons = ArrayList<String>()
+
+        for (p in playerProfiles) {
+            if (!active()) throw java.util.concurrent.CancellationException()
+            val resolved = resolveStreamWithProfile(track.nativeId, p, vd)
+            if (resolved == null) {
+                reasons.add("${p.label}:no-url")
+                continue
+            }
+            val (url, contentLen) = resolved
+            val bytes = downloadAudio(url, p.ua, contentLen, active)
+            if (!active()) throw java.util.concurrent.CancellationException()
+            if (bytes != null && bytes.size >= 10_000) {
+                val kind = Mp3Probe.kind(bytes)
+                if (kind == "webm-opus" || kind == "ogg-vorbis" || kind == "flac" || kind == "id3" || kind == "mpeg-like") {
+                    DangoLogger.info("YT Music loaded via {}", "${p.label} (${bytes.size} bytes, fmt=$kind)")
+                    return KugouMusicSource.LoadedAudio(NeteaseApi.SongUrl(url, false), bytes)
+                }
+                DangoLogger.warn("YT Music rejected format: {}", "${p.label} fmt=$kind size=${bytes.size}")
+                reasons.add("${p.label}:fmt=$kind")
+            } else {
+                reasons.add("${p.label}:dl-fail")
+            }
+        }
+
+        // Fallback qua API cong khai (Piped / Invidious) neu YouTube chan truc tiep theo IP
+        val fallbackStream = resolveViaPublicFallback(track.nativeId, active)
+        if (fallbackStream != null) {
+            val bytes = downloadAudio(fallbackStream, WEB_REMIX_UA, 0L, active)
+            if (!active()) throw java.util.concurrent.CancellationException()
+            if (bytes != null && bytes.size >= 10_000 && Mp3Probe.kind(bytes) == "webm-opus") {
+                DangoLogger.info("YT Music loaded via public fallback: {} bytes", bytes.size)
+                return KugouMusicSource.LoadedAudio(NeteaseApi.SongUrl(fallbackStream, false), bytes)
+            }
+            reasons.add("fallback:dl-fail")
+        }
+
+        val summary = reasons.joinToString(", ")
+        DangoLogger.warn("YT Music all sources failed: {}", "${track.nativeId} -> $summary")
+        throw SourceAccessException("YT Music failed ($summary)")
+    }
+
+    private fun resolveStreamWithProfile(videoId: String, p: ClientProfile, vd: String): Pair<String, Long>? {
         val client = JsonObject().apply {
-            addProperty("clientName", clientName)
-            addProperty("clientVersion", clientVersion)
+            addProperty("clientName", p.clientName)
+            addProperty("clientVersion", p.clientVersion)
             addProperty("hl", "en")
             addProperty("gl", "US")
-            if (clientName == "ANDROID_VR") {
+            if (vd.isNotEmpty()) addProperty("visitorData", vd)
+            if (p.vrDevice) {
                 addProperty("deviceMake", "Oculus")
                 addProperty("deviceModel", "Quest 3")
                 addProperty("osName", "Android")
                 addProperty("osVersion", "12L")
             }
+            if (p.androidSdk > 0) addProperty("androidSdkVersion", p.androidSdk)
+        }
+        val context = JsonObject().apply {
+            add("client", client)
+            if (p.embedded) {
+                add("thirdParty", JsonObject().apply {
+                    addProperty("embedUrl", "https://www.youtube.com/")
+                })
+            }
         }
         val payload = JsonObject().apply {
             addProperty("videoId", videoId)
-            add("context", JsonObject().apply { add("client", client) })
+            add("context", context)
             addProperty("contentCheckOk", true)
             addProperty("racyCheckOk", true)
         }
-        val root = postJson("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", payload.toString(), ua, "https://www.youtube.com/")
+        val headers = HashMap<String, String>()
+        headers["X-YouTube-Client-Name"] = p.clientId
+        headers["X-YouTube-Client-Version"] = p.clientVersion
+        if (vd.isNotEmpty()) headers["X-Goog-Visitor-Id"] = vd
+        if (p.embedded) {
+            headers["Origin"] = "https://www.youtube.com"
+            headers["Referer"] = "https://www.youtube.com/"
+        }
+
+        val root = postJson("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", payload.toString(), p.ua, headers)
             ?: return null
+
+        val status = root.get("playabilityStatus")?.takeIf { it.isJsonObject }?.asJsonObject?.text("status").orEmpty()
         val formats = root.get("streamingData")?.takeIf { it.isJsonObject }?.asJsonObject
-            ?.get("adaptiveFormats")?.takeIf { it.isJsonArray }?.asJsonArray ?: return null
+            ?.get("adaptiveFormats")?.takeIf { it.isJsonArray }?.asJsonArray
+        if (formats == null) {
+            val reason = root.get("playabilityStatus")?.takeIf { it.isJsonObject }?.asJsonObject?.text("reason").orEmpty()
+            DangoLogger.warn("YT Music no streamingData: {}", "${p.label} status=$status reason=$reason")
+            return null
+        }
 
         val preferredItags = listOf(251L, 250L, 249L)
-        val candidates = ArrayList<Pair<Long, String>>()
+        val candidates = ArrayList<Triple<Long, String, Long>>()
         for (i in 0 until formats.size()) {
             val f = formats.get(i).takeIf { it.isJsonObject }?.asJsonObject ?: continue
             val url = f.text("url")
             if (url.isBlank()) continue
             val mime = f.text("mimeType")
             val itag = f.number("itag")
+            val clen = f.text("contentLength").toLongOrNull() ?: 0L
             if (itag in preferredItags || (mime.contains("audio/webm", true) && mime.contains("opus", true))) {
-                candidates.add(itag to url)
+                candidates.add(Triple(itag, url, clen))
             }
         }
-        for (target in preferredItags) {
-            candidates.firstOrNull { it.first == target }?.let { return it.second }
+        if (candidates.isEmpty()) {
+            DangoLogger.warn("YT Music 0 webm formats: {}", "${p.label} status=$status total=${formats.size()}")
+            return null
         }
-        return candidates.firstOrNull()?.second
+        for (target in preferredItags) {
+            candidates.firstOrNull { it.first == target }?.let { return it.second to it.third }
+        }
+        val first = candidates.first()
+        return first.second to first.third
+    }
+
+    private fun resolveViaPublicFallback(videoId: String, active: () -> Boolean): String? {
+        val pipedBases = listOf(
+            "https://api.piped.private.coffee",
+            "https://pipedapi.kavin.rocks",
+        )
+        for (base in pipedBases) {
+            if (!active()) throw java.util.concurrent.CancellationException()
+            val bytes = downloadSimple("$base/streams/$videoId", WEB_REMIX_UA, 2 * 1024 * 1024, active) ?: continue
+            val parsed = try { JsonParser().parse(String(bytes, Charsets.UTF_8)) } catch (_: Exception) { continue }
+            if (!parsed.isJsonObject) continue
+            val streams = parsed.asJsonObject.get("audioStreams")?.takeIf { it.isJsonArray }?.asJsonArray ?: continue
+            var bestUrl = ""
+            var bestBitrate = -1L
+            for (i in 0 until streams.size()) {
+                val s = streams.get(i).takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                val mime = s.text("mimeType")
+                val url = s.text("url")
+                if (url.isNotBlank() && mime.contains("webm", true)) {
+                    val br = s.number("bitrate")
+                    if (br > bestBitrate) {
+                        bestBitrate = br
+                        bestUrl = url
+                    }
+                }
+            }
+            if (bestUrl.isNotBlank()) return bestUrl
+        }
+        val invBases = listOf(
+            "https://inv.nadeko.net",
+            "https://yewtu.be",
+        )
+        for (base in invBases) {
+            if (!active()) throw java.util.concurrent.CancellationException()
+            val bytes = downloadSimple("$base/api/v1/videos/$videoId?fields=adaptiveFormats", WEB_REMIX_UA, 2 * 1024 * 1024, active) ?: continue
+            val parsed = try { JsonParser().parse(String(bytes, Charsets.UTF_8)) } catch (_: Exception) { continue }
+            if (!parsed.isJsonObject) continue
+            val formats = parsed.asJsonObject.get("adaptiveFormats")?.takeIf { it.isJsonArray }?.asJsonArray ?: continue
+            for (i in 0 until formats.size()) {
+                val f = formats.get(i).takeIf { it.isJsonObject }?.asJsonObject ?: continue
+                val type = f.text("type")
+                val url = f.text("url")
+                if (url.isNotBlank() && type.contains("audio/webm", true) && type.contains("opus", true)) {
+                    return url
+                }
+            }
+        }
+        return null
     }
 
     override fun lyrics(track: NeteaseTrack): Lyrics? {
@@ -232,7 +384,7 @@ object YtMusicSource : MusicSourceApi {
         }
         fetchLrcLib(getUrl)?.let { return it }
         val q = (track.name + " " + artist).trim()
-        val searchBytes = downloadBytes("https://lrclib.net/api/search?q=${SourceHttp.enc(q)}", "DangoMusic/1.8 (https://github.com/Sorihiko/DangoMusic)")
+        val searchBytes = downloadSimple("https://lrclib.net/api/search?q=${SourceHttp.enc(q)}", "DangoMusic/1.8 (https://github.com/Sorihiko/DangoMusic)")
             ?: return null
         val parsed = try { JsonParser().parse(String(searchBytes, Charsets.UTF_8)) } catch (_: Exception) { return null }
         if (!parsed.isJsonArray) return null
@@ -249,15 +401,16 @@ object YtMusicSource : MusicSourceApi {
     }
 
     private fun fetchLrcLib(url: String): Lyrics? {
-        val bytes = downloadBytes(url, "DangoMusic/1.8 (https://github.com/Sorihiko/DangoMusic)") ?: return null
-        val obj = try { JsonParser().parse(String(bytes, Charsets.UTF_8)).asJsonObject } catch (_: Exception) { return null }
-        val synced = obj.text("syncedLyrics")
+        val bytes = downloadSimple(url, "DangoMusic/1.8 (https://github.com/Sorihiko/DangoMusic)") ?: return null
+        val parsed = try { JsonParser().parse(String(bytes, Charsets.UTF_8)) } catch (_: Exception) { return null }
+        if (!parsed.isJsonObject) return null
+        val synced = parsed.asJsonObject.text("syncedLyrics")
         if (synced.isBlank()) return null
         val lines = LyricsProvider.parseLrc(synced)
         return if (lines.isEmpty()) null else Lyrics(lines, "LRCLIB")
     }
 
-    private fun postJson(url: String, body: String, ua: String, origin: String): JsonObject? {
+    private fun postJson(url: String, body: String, ua: String, extraHeaders: Map<String, String>): JsonObject? {
         val conn = URL(url).openConnection() as HttpURLConnection
         return try {
             conn.requestMethod = "POST"
@@ -266,47 +419,137 @@ object YtMusicSource : MusicSourceApi {
             conn.readTimeout = 15000
             conn.setRequestProperty("User-Agent", ua)
             conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-            conn.setRequestProperty("Origin", origin.trimEnd('/'))
-            conn.setRequestProperty("Referer", origin)
+            conn.setRequestProperty("Accept-Encoding", "gzip")
+            for ((k, v) in extraHeaders) conn.setRequestProperty(k, v)
             conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
-            if (conn.responseCode !in 200..299) return null
-            val text = conn.inputStream.use { String(it.readBytes(), Charsets.UTF_8) }
-            JsonParser().parse(text).asJsonObject
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                DangoLogger.warn("YT Music POST HTTP {}", "$code (${url.substringBefore("?")})")
+                return null
+            }
+            val rawStream = conn.inputStream
+            val stream = if ("gzip".equals(conn.contentEncoding, true)) GZIPInputStream(rawStream) else rawStream
+            val text = stream.use { String(it.readBytes(), Charsets.UTF_8) }
+            JsonParser().parse(text).takeIf { it.isJsonObject }?.asJsonObject
         } catch (e: Exception) {
-            DangoLogger.warn("YT Music request failed: {}", e.toString())
+            DangoLogger.warn("YT Music POST failed: {}", e.toString())
             null
         } finally {
             conn.disconnect()
         }
     }
 
-    private fun downloadBytes(url: String, ua: String, maxBytes: Int = 64 * 1024 * 1024): ByteArray? {
+    private fun downloadAudio(url: String, ua: String, expectedLen: Long, active: () -> Boolean, maxBytes: Int = 64 * 1024 * 1024): ByteArray? {
+        val chunked = downloadChunked(url, ua, expectedLen, active, maxBytes)
+        if (chunked != null && chunked.size >= 10_000) return chunked
+        if (!active()) throw java.util.concurrent.CancellationException()
+        return downloadSimple(url, ua, maxBytes, active)
+    }
+
+    private fun downloadChunked(url: String, ua: String, expectedLen: Long, active: () -> Boolean, maxBytes: Int): ByteArray? {
+        val out = ByteArrayOutputStream()
+        var offset = 0L
+        var total = expectedLen
+        val chunkSize = 2L * 1024L * 1024L
+
+        while (offset < maxBytes) {
+            if (!active()) throw java.util.concurrent.CancellationException()
+            val end = if (total > 0) minOf(offset + chunkSize - 1, total - 1) else offset + chunkSize - 1
+            val requestedBytes = end - offset + 1
+            var current = URL(url)
+            var gotChunk = false
+            var done = false
+
+            for (hop in 0 until 5) {
+                val conn = current.openConnection() as HttpURLConnection
+                try {
+                    conn.instanceFollowRedirects = false
+                    conn.connectTimeout = 8000
+                    conn.readTimeout = 20000
+                    conn.setRequestProperty("User-Agent", ua)
+                    conn.setRequestProperty("Accept-Encoding", "identity")
+                    conn.setRequestProperty("Range", "bytes=$offset-$end")
+                    val code = conn.responseCode
+                    if (code in 300..399) {
+                        val loc = conn.getHeaderField("Location") ?: return null
+                        current = URL(current, loc)
+                        continue
+                    }
+                    if (code == 206 || code == 200) {
+                        val contentRange = conn.getHeaderField("Content-Range")
+                        if (contentRange != null && "/" in contentRange) {
+                            contentRange.substringAfter("/").toLongOrNull()?.let { if (it > 0) total = it }
+                        }
+                        var readThisChunk = 0L
+                        conn.inputStream.use { input ->
+                            val buf = ByteArray(16384)
+                            while (true) {
+                                if (!active()) throw java.util.concurrent.CancellationException()
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                if (out.size() + n > maxBytes) return null
+                                out.write(buf, 0, n)
+                                readThisChunk += n
+                            }
+                        }
+                        offset += readThisChunk
+                        gotChunk = true
+                        if (code == 200 || readThisChunk == 0L || (total > 0 && offset >= total) || (total <= 0 && readThisChunk < requestedBytes)) {
+                            done = true
+                        }
+                        break
+                    }
+                    DangoLogger.warn("YT Music chunked HTTP {}", "$code at offset $offset")
+                    return null
+                } catch (e: java.util.concurrent.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    DangoLogger.warn("YT Music chunked error: {}", e.toString())
+                    return null
+                } finally {
+                    conn.disconnect()
+                }
+            }
+            if (!gotChunk) return null
+            if (done) break
+        }
+        return if (out.size() > 0) out.toByteArray() else null
+    }
+
+    private fun downloadSimple(url: String, ua: String, maxBytes: Int = 64 * 1024 * 1024, active: () -> Boolean = { true }): ByteArray? {
         var current = URL(url)
-        repeat(6) {
+        for (hop in 0 until 6) {
+            if (!active()) throw java.util.concurrent.CancellationException()
             val conn = current.openConnection() as HttpURLConnection
             try {
                 conn.instanceFollowRedirects = false
-                conn.connectTimeout = 8000
-                conn.readTimeout = 20000
+                conn.connectTimeout = 7000
+                conn.readTimeout = 15000
                 conn.setRequestProperty("User-Agent", ua)
                 conn.setRequestProperty("Accept-Encoding", "identity")
                 val code = conn.responseCode
                 if (code in 300..399) {
                     current = URL(current, conn.getHeaderField("Location") ?: return null)
-                } else {
-                    if (code !in 200..299) return null
-                    return conn.inputStream.use { input ->
-                        val out = ByteArrayOutputStream()
-                        val buf = ByteArray(16384)
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n < 0) break
-                            if (out.size() + n > maxBytes) return null
-                            out.write(buf, 0, n)
-                        }
-                        out.toByteArray()
-                    }
+                    continue
                 }
+                if (code !in 200..299) {
+                    DangoLogger.warn("YT Music GET HTTP {}", "$code (${current.host})")
+                    return null
+                }
+                return conn.inputStream.use { input ->
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(16384)
+                    while (true) {
+                        if (!active()) throw java.util.concurrent.CancellationException()
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        if (out.size() + n > maxBytes) return null
+                        out.write(buf, 0, n)
+                    }
+                    out.toByteArray()
+                }
+            } catch (e: java.util.concurrent.CancellationException) {
+                throw e
             } catch (_: Exception) {
                 return null
             } finally {
