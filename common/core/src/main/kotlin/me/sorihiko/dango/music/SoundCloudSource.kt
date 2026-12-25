@@ -45,7 +45,7 @@ object SoundCloudSource : MusicSourceApi {
     private const val CHART_TOP_ID = -9211L
     private const val CHART_TREND_ID = -9212L
 
-    internal fun permalinkOf(nativeId: String): String? = metaCache[nativeId]?.permalink?.takeIf { it.startsWith("http") }
+    fun permalinkOf(nativeId: String): String? = metaCache[nativeId]?.permalink?.takeIf { it.startsWith("http") }
 
     override fun recommend(): List<NeteasePlaylist> =
         curatedMixes.map { (id, title, _) -> NeteasePlaylist(id, title, 25, "", false) }
