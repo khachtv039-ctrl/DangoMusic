@@ -10,6 +10,7 @@ internal object Mp3Probe {
     fun kind(bytes: ByteArray): String {
         fun tag(offset: Int, text: String) = bytes.size >= offset + text.length && text.indices.all { bytes[offset + it].toInt() and 255 == text[it].toInt() }
         return when {
+            bytes.size >= 4 && (bytes[0].toInt() and 255) == 0x1A && (bytes[1].toInt() and 255) == 0x45 && (bytes[2].toInt() and 255) == 0xDF && (bytes[3].toInt() and 255) == 0xA3 -> "webm-opus"
             tag(0, "fLaC") -> "flac"
             tag(0, "OggS") -> {
                 // 第一个 Ogg 页的段表之后才是识别包，不能只凭 OggS 推断编码。

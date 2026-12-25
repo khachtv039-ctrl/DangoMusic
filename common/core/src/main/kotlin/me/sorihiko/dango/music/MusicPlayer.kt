@@ -446,8 +446,12 @@ object MusicPlayer {
 
     private fun load(gen: Int, track: NeteaseTrack, startAt: (() -> Long)? = null, paused: Boolean = false) {
         try {
-            val kugou = if (track.source == MusicSource.KUGOU) KugouMusicSource.loadAudio(track) { gen == generation } else null
-            val url = if (track.source == MusicSource.KUGOU) kugou?.info else MusicSources.api(track.source).songUrl(track)
+            val kugou = when (track.source) {
+                MusicSource.KUGOU -> KugouMusicSource.loadAudio(track) { gen == generation }
+                MusicSource.YTMUSIC -> YtMusicSource.loadAudio(track) { gen == generation }
+                else -> null
+            }
+            val url = if (track.source == MusicSource.KUGOU || track.source == MusicSource.YTMUSIC) kugou?.info else MusicSources.api(track.source).songUrl(track)
             if (gen != generation) return
             if (url == null) return fail(gen, if (track.source == MusicSource.NETEASE) "拿不到播放地址"
                 else if (NativeAccounts.get(track.source) != null) "No playable MP3. Your login may have expired, or this song is restricted by membership or region."

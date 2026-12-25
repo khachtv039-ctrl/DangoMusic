@@ -44,6 +44,7 @@ internal interface AudioDecoder : Closeable {
         }
 
         fun open(bytes: ByteArray): AudioDecoder = when (Mp3Probe.kind(bytes)) {
+            "webm-opus" -> WebmOpusDecoder(bytes)
             "flac" -> Flac(bytes)
             "ogg-vorbis" -> Vorbis(bytes)
             "ogg-opus" -> throw SourceAccessException("Ogg Opus audio is not supported yet.")

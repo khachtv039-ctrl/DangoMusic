@@ -10,6 +10,7 @@ object CloudDrives {
         MusicSource.NETEASE -> NeteaseApi.CLOUD_ID
         MusicSource.QQ -> QQ_ID
         MusicSource.KUGOU -> KUGOU_ID
+        MusicSource.YTMUSIC -> -9001L
     }
     fun entry(source: MusicSource): NeteasePlaylist? {
         val loggedIn = if (source == MusicSource.NETEASE) NeteaseApi.loggedIn else NativeAccounts.get(source) != null

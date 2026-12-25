@@ -88,6 +88,7 @@ subprojects {
         "shade"(kotlin("stdlib"))
         "shade"("javazoom:jlayer:1.0.1")
         "shade"("org.jcraft:jorbis:0.0.17")
+        "shade"("io.github.jaredmdobson:concentus:1.0.2")
         "shade"("com.google.zxing:core:3.3.3")
     }
 
@@ -117,6 +118,7 @@ subprojects {
         relocate("org.jetbrains.annotations", "me.sorihiko.dango.shadow.annotations.jetbrains")
         relocate("javazoom", "me.sorihiko.dango.shadow.javazoom")
         relocate("com.jcraft", "me.sorihiko.dango.shadow.jcraft")
+        relocate("io.github.jaredmdobson.concentus", "me.sorihiko.dango.shadow.concentus")
         relocate("com.google.zxing", "me.sorihiko.dango.shadow.zxing")
         exclude("module-info.class", "META-INF/versions/**", "META-INF/*.kotlin_module")
         addMultiReleaseAttribute.set(false)
