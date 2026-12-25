@@ -42,7 +42,7 @@ object NativeAccounts {
     fun get(source: MusicSource): NativeAccount? = load(source)?.also(::renewIfDue)
 
     private fun load(source: MusicSource): NativeAccount? = synchronized(lock) {
-        if (source == MusicSource.NETEASE || source == MusicSource.YTMUSIC) return@synchronized null
+        if (source == MusicSource.NETEASE || source == MusicSource.YTMUSIC || source == MusicSource.ZING) return@synchronized null
         if (loaded.add(source)) {
             try {
                 val file = path(source)

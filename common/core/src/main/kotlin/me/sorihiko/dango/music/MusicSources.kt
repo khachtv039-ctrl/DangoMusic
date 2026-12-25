@@ -7,7 +7,7 @@ import java.security.MessageDigest
 
 /** Persistent provider names; never use a process-local counter as a song identifier. */
 enum class MusicSource(val key: String, val label: String) {
-    NETEASE("netease", "NetEase"), QQ("qq", "QQ Music"), KUGOU("kugou", "Kugou"), YTMUSIC("ytmusic", "YT Music");
+    NETEASE("netease", "NetEase"), QQ("qq", "QQ Music"), KUGOU("kugou", "Kugou"), YTMUSIC("ytmusic", "YT Music"), ZING("zing", "Zing MP3");
 }
 
 /** Only locally-authored public messages belong here; never include a token or request URL. */
@@ -111,6 +111,7 @@ object MusicSources {
         MusicSource.QQ -> QqMusicSource
         MusicSource.KUGOU -> KugouMusicSource
         MusicSource.YTMUSIC -> YtMusicSource
+        MusicSource.ZING -> ZingMp3Source
     }
 
     /** 专辑页的标题：歌里没带专辑名时写"未知专辑" */
