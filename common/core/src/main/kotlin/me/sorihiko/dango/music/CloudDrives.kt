@@ -10,6 +10,7 @@ object CloudDrives {
         MusicSource.NETEASE -> NeteaseApi.CLOUD_ID
         MusicSource.QQ -> QQ_ID
         MusicSource.KUGOU -> KUGOU_ID
+        MusicSource.SOUNDCLOUD -> -9003L
         MusicSource.YTMUSIC -> -9001L
         MusicSource.ZING -> -9002L
     }

@@ -42,7 +42,7 @@ object NativeAccounts {
     fun get(source: MusicSource): NativeAccount? = load(source)?.also(::renewIfDue)
 
     private fun load(source: MusicSource): NativeAccount? = synchronized(lock) {
-        if (source == MusicSource.NETEASE || source == MusicSource.YTMUSIC || source == MusicSource.ZING) return@synchronized null
+        if (source == MusicSource.NETEASE || source == MusicSource.YTMUSIC || source == MusicSource.ZING || source == MusicSource.SOUNDCLOUD) return@synchronized null
         if (loaded.add(source)) {
             try {
                 val file = path(source)
@@ -135,7 +135,7 @@ object NativeAccounts {
 
     /** Also fills profiles saved by earlier beta versions, without another QR login. */
     fun refreshProfile(source: MusicSource) {
-        if (source == MusicSource.NETEASE) return
+        if (source == MusicSource.NETEASE || source == MusicSource.SOUNDCLOUD) return
         val account = get(source) ?: return
         if (account.nickname.isNotEmpty() && account.avatarUrl.isNotEmpty()) return
         synchronized(lock) {

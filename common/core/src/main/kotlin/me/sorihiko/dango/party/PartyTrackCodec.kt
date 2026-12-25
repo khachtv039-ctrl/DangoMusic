@@ -22,6 +22,7 @@ internal object PartyTrackCodec {
             MusicSource.NETEASE -> native.toLongOrNull()?.takeIf { it > 0 } ?: return null
             MusicSource.QQ -> if (validMid(native)) MusicSources.stableId(source,native) else return null
             MusicSource.KUGOU -> if (native.matches(Regex("[A-F0-9]{32}"))) MusicSources.stableId(source,native) else return null
+            MusicSource.SOUNDCLOUD -> if (native.matches(Regex("[0-9]{1,20}"))) MusicSources.stableId(source, native) else return null
             MusicSource.YTMUSIC -> if (native.matches(Regex("[A-Za-z0-9_-]{11}"))) MusicSources.stableId(source, native) else return null
             MusicSource.ZING -> if (native.matches(Regex("[A-Za-z0-9]{6,16}"))) MusicSources.stableId(source, native) else return null
         }

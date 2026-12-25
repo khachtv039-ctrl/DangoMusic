@@ -100,6 +100,7 @@ internal class TrackMenu(private val ui: Ui) {
         return when (t.source) {
             MusicSource.NETEASE -> if (t.id > 0) "https://music.163.com/song?id=${t.id}" else null
             MusicSource.QQ -> if (t.nativeId.matches(Regex("[A-Za-z0-9]{1,64}"))) "https://y.qq.com/n/ryqq/songDetail/${t.nativeId}" else null
+            MusicSource.SOUNDCLOUD -> SoundCloudSource.permalinkOf(t.nativeId)
             MusicSource.YTMUSIC -> if (t.nativeId.matches(Regex("[A-Za-z0-9_-]{11}"))) "https://music.youtube.com/watch?v=${t.nativeId}" else null
             MusicSource.ZING -> if (t.nativeId.matches(Regex("[A-Za-z0-9]{6,16}"))) "https://zingmp3.vn/bai-hat/song/${t.nativeId}.html" else null
             else -> null

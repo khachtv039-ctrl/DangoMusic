@@ -7,7 +7,7 @@ import java.security.MessageDigest
 
 /** Persistent provider names; never use a process-local counter as a song identifier. */
 enum class MusicSource(val key: String, val label: String) {
-    NETEASE("netease", "NetEase"), QQ("qq", "QQ Music"), KUGOU("kugou", "Kugou"), YTMUSIC("ytmusic", "YT Music"), ZING("zing", "Zing MP3");
+    NETEASE("netease", "NetEase"), QQ("qq", "QQ Music"), KUGOU("kugou", "Kugou"), YTMUSIC("ytmusic", "YT Music"), ZING("zing", "Zing MP3"), SOUNDCLOUD("soundcloud", "SoundCloud");
 }
 
 /** Only locally-authored public messages belong here; never include a token or request URL. */
@@ -110,6 +110,7 @@ object MusicSources {
         MusicSource.NETEASE -> netease
         MusicSource.QQ -> QqMusicSource
         MusicSource.KUGOU -> KugouMusicSource
+        MusicSource.SOUNDCLOUD -> SoundCloudSource
         MusicSource.YTMUSIC -> YtMusicSource
         MusicSource.ZING -> ZingMp3Source
     }
