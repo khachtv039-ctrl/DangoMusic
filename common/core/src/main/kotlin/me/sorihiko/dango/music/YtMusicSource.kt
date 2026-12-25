@@ -214,7 +214,7 @@ object YtMusicSource : MusicSourceApi {
 
     override fun lyrics(track: NeteaseTrack): Lyrics? {
         val cleanTitle = track.name
-            .replace(Regex("\s*[\(\[].*?[\)\]]"), "")
+            .substringBefore(" (").substringBefore(" [")
             .trim()
             .ifEmpty { track.name }
         val artist = track.artists.firstOrNull()?.takeIf { !it.equals("YouTube Music", true) }.orEmpty()
