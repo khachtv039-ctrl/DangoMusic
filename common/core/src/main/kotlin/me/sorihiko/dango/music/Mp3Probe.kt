@@ -22,6 +22,8 @@ internal object Mp3Probe {
                 }
             }
             tag(4, "ftyp") -> "mp4"
+            AacAudioDecoder.isMpegTs(bytes) -> "aac-ts"
+            AacAudioDecoder.isAdts(bytes) -> "aac-adts"
             tag(0, "RIFF") -> "riff"
             tag(0, "ID3") -> "id3"
             bytes.firstOrNull()?.toInt()?.and(255) == 255 -> "mpeg-like"

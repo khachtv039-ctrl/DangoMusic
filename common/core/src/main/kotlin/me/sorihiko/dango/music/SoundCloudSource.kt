@@ -1,6 +1,5 @@
 package me.sorihiko.dango.music
 
-import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import me.sorihiko.dango.DangoLogger
@@ -24,7 +23,7 @@ object SoundCloudSource : MusicSourceApi {
     @Volatile private var cachedClientId: String = ""
     @Volatile private var clientIdTimeMs: Long = 0L
 
-    private data class Transcoding(val url: String, val protocol: String, val mimeType: String)
+    private data class Transcoding(val url: String, val protocol: String, val mimeType: String, val priority: Int)
     private data class CachedMeta(
         val transcodings: List<Transcoding>,
         val trackAuth: String,
@@ -142,17 +141,29 @@ object SoundCloudSource : MusicSourceApi {
             val url = t.text("url")
             val fmt = t.get("format")?.takeIf { it.isJsonObject }?.asJsonObject ?: continue
             val protocol = fmt.text("protocol")
-            val mime = fmt.text("mime_type")
-            if (url.startsWith("http") && mime.contains("mpeg", true) && (protocol == "progressive" || protocol == "hls")) {
-                out.add(Transcoding(url, protocol, mime))
+            val mime = fmt.text("mime_type").lowercase()
+            if (!url.startsWith("http")) continue
+            if (mime.contains("mpegurl")) continue
+            if (protocol != "progressive" && protocol != "hls") continue
+
+            val isMp3 = mime == "audio/mpeg" || (mime.startsWith("audio/mpeg") && !mime.contains("mpegurl"))
+            val isAac = mime.contains("audio/mp4") || mime.contains("mp4a") || mime.contains("aac")
+            if (!isMp3 && !isAac) continue
+
+            val priority = when {
+                isMp3 && protocol == "progressive" -> 0
+                isMp3 && protocol == "hls" -> 1
+                isAac && protocol == "progressive" -> 2
+                else -> 3
             }
+            out.add(Transcoding(url, protocol, mime, priority))
         }
-        return out
+        return out.sortedBy { it.priority }
     }
 
     override fun songUrl(track: NeteaseTrack): NeteaseApi.SongUrl? {
         val meta = loadMeta(track.nativeId) ?: return null
-        val chosen = pickTranscoding(meta.transcodings) ?: return null
+        val chosen = meta.transcodings.firstOrNull() ?: return null
         val mediaUrl = resolveTranscodingUrl(chosen.url, meta.trackAuth) ?: return null
         return NeteaseApi.SongUrl(mediaUrl, false)
     }
@@ -162,27 +173,28 @@ object SoundCloudSource : MusicSourceApi {
             ?: throw SourceAccessException("SoundCloud: Khong lay duoc thong tin bai hat.")
         if (!active()) throw java.util.concurrent.CancellationException()
 
-        val ordered = meta.transcodings.sortedBy { if (it.protocol == "progressive") 0 else 1 }
-        var lastErr = "No MP3 stream available"
+        var lastErr = "Khong co luong am thanh kha dung"
 
-        for (tr in ordered) {
+        for (tr in meta.transcodings) {
             if (!active()) throw java.util.concurrent.CancellationException()
             val resolvedUrl = resolveTranscodingUrl(tr.url, meta.trackAuth)
             if (resolvedUrl == null) {
-                lastErr = "Khong lay duoc link phat (${tr.protocol})"
+                lastErr = "Khong lay duoc link phat (${tr.protocol}/${tr.mimeType})"
                 continue
             }
             val bytes = if (tr.protocol == "progressive") {
                 httpGetBytes(resolvedUrl, REFERER, 64 * 1024 * 1024, active)
             } else {
-                downloadHlsMp3(resolvedUrl, active)
+                downloadHlsAudio(resolvedUrl, active)
             }
             if (!active()) throw java.util.concurrent.CancellationException()
             if (bytes != null && bytes.size >= 10_000 && Mp3Probe.decodable(bytes)) {
-                DangoLogger.info("SoundCloud loaded {} via {}: {} bytes ({})", track.nativeId, tr.protocol, bytes.size, Mp3Probe.kind(bytes))
+                DangoLogger.info("SoundCloud loaded {} via {}: {} bytes ({})", track.nativeId, "${tr.protocol}/${tr.mimeType}", bytes.size, Mp3Probe.kind(bytes))
                 return KugouMusicSource.LoadedAudio(NeteaseApi.SongUrl(resolvedUrl, false), bytes)
             }
-            lastErr = "Tai luong ${tr.protocol} that bai"
+            val kind = bytes?.let { Mp3Probe.kind(it) } ?: "null"
+            DangoLogger.warn("SoundCloud rejected stream {}: kind={} size={}", "${tr.protocol}/${tr.mimeType}", kind, bytes?.size ?: 0)
+            lastErr = "Khong giai ma duoc (${kind})"
         }
         throw SourceAccessException("SoundCloud: $lastErr")
     }
@@ -195,9 +207,6 @@ object SoundCloudSource : MusicSourceApi {
         return metaCache[nativeId]
     }
 
-    private fun pickTranscoding(list: List<Transcoding>): Transcoding? =
-        list.firstOrNull { it.protocol == "progressive" } ?: list.firstOrNull { it.protocol == "hls" }
-
     private fun resolveTranscodingUrl(transcodingUrl: String, trackAuth: String): String? {
         val sep = if ("?" in transcodingUrl) "&" else "?"
         val withAuth = if (trackAuth.isNotBlank()) "${transcodingUrl}${sep}track_authorization=${SourceHttp.enc(trackAuth)}" else transcodingUrl
@@ -205,26 +214,75 @@ object SoundCloudSource : MusicSourceApi {
         return obj.text("url").takeIf { it.startsWith("http") }
     }
 
-    private fun downloadHlsMp3(m3u8Url: String, active: () -> Boolean): ByteArray? {
+    private fun downloadHlsAudio(m3u8Url: String, active: () -> Boolean, depth: Int = 0): ByteArray? {
+        if (depth > 2) return null
         val m3u8Bytes = httpGetBytes(m3u8Url, REFERER, 2 * 1024 * 1024, active) ?: return null
         val playlistText = String(m3u8Bytes, Charsets.UTF_8)
+        if (!playlistText.trimStart().startsWith("#EXTM3U")) {
+            return if (m3u8Bytes.size >= 10_000) m3u8Bytes else null
+        }
         if (playlistText.contains("#EXT-X-KEY") && !playlistText.contains("METHOD=NONE")) {
             DangoLogger.warn("SoundCloud HLS encrypted stream skipped")
             return null
         }
+
         val baseUrl = URL(m3u8Url)
-        val segments = playlistText.lines()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() && !it.startsWith("#") }
-            .map { line -> if (line.startsWith("http")) line else URL(baseUrl, line).toString() }
+        val lines = playlistText.lines().map { it.trim() }.filter { it.isNotEmpty() }
+
+        // Neu la master playlist (#EXT-X-STREAM-INF), chuyen tiep sang media playlist con
+        for (i in lines.indices) {
+            if (lines[i].startsWith("#EXT-X-STREAM-INF")) {
+                val next = lines.drop(i + 1).firstOrNull { !it.startsWith("#") }
+                if (next != null) {
+                    val subUrl = if (next.startsWith("http")) next else URL(baseUrl, next).toString()
+                    return downloadHlsAudio(subUrl, active, depth + 1)
+                }
+            }
+        }
+
+        var initMapUrl: String? = null
+        var initMapRange: Pair<Long, Long>? = null
+        val segments = ArrayList<Pair<String, Pair<Long, Long>?>>()
+        var pendingRange: Pair<Long, Long>? = null
+        var lastRangeEnd = 0L
+
+        for (line in lines) {
+            if (line.startsWith("#EXT-X-MAP:")) {
+                val uri = extractAttr(line, "URI")
+                if (uri != null) {
+                    initMapUrl = if (uri.startsWith("http")) uri else URL(baseUrl, uri).toString()
+                    val br = extractAttr(line, "BYTERANGE")
+                    if (br != null) initMapRange = parseByteRange(br, 0L)
+                }
+            } else if (line.startsWith("#EXT-X-BYTERANGE:")) {
+                val br = line.substringAfter("#EXT-X-BYTERANGE:").trim()
+                val parsed = parseByteRange(br, lastRangeEnd)
+                if (parsed != null) {
+                    pendingRange = parsed
+                    lastRangeEnd = parsed.second + 1
+                }
+            } else if (!line.startsWith("#")) {
+                val segUrl = if (line.startsWith("http")) line else URL(baseUrl, line).toString()
+                segments.add(segUrl to pendingRange)
+                pendingRange = null
+            }
+        }
         if (segments.isEmpty()) return null
 
         val out = ByteArrayOutputStream()
-        for ((idx, segUrl) in segments.withIndex()) {
+        var isFmp4 = false
+        if (initMapUrl != null) {
+            val initBytes = httpGetBytes(initMapUrl, REFERER, 4 * 1024 * 1024, active, initMapRange) ?: return null
+            out.write(initBytes)
+            isFmp4 = AacAudioDecoder.isMp4(initBytes)
+        }
+
+        for ((idx, pair) in segments.withIndex()) {
             if (!active()) throw java.util.concurrent.CancellationException()
-            val seg = httpGetBytes(segUrl, REFERER, 8 * 1024 * 1024, active) ?: return null
+            val seg = httpGetBytes(pair.first, REFERER, 8 * 1024 * 1024, active, pair.second) ?: return null
+            if (idx == 0 && !isFmp4 && AacAudioDecoder.isMp4(seg)) isFmp4 = true
             var offset = 0
-            if (idx > 0 && seg.size >= 10 && seg[0].toInt() == 'I'.code && seg[1].toInt() == 'D'.code && seg[2].toInt() == '3'.code) {
+            if (!isFmp4 && idx > 0 && seg.size >= 10 && seg[0].toInt() == 'I'.code && seg[1].toInt() == 'D'.code && seg[2].toInt() == '3'.code) {
                 val tagSize = ((seg[6].toInt() and 0x7F) shl 21) or
                     ((seg[7].toInt() and 0x7F) shl 14) or
                     ((seg[8].toInt() and 0x7F) shl 7) or
@@ -238,6 +296,23 @@ object SoundCloudSource : MusicSourceApi {
             }
         }
         return out.toByteArray()
+    }
+
+    private fun extractAttr(line: String, key: String): String? {
+        val marker = "$key=\""
+        val start = line.indexOf(marker)
+        if (start < 0) return null
+        val vStart = start + marker.length
+        val vEnd = line.indexOf('"', vStart)
+        return if (vEnd > vStart) line.substring(vStart, vEnd) else null
+    }
+
+    private fun parseByteRange(spec: String, defaultOffset: Long): Pair<Long, Long>? {
+        val parts = spec.split("@")
+        val length = parts[0].toLongOrNull() ?: return null
+        val start = if (parts.size > 1) (parts[1].toLongOrNull() ?: defaultOffset) else defaultOffset
+        if (length <= 0L || start < 0L) return null
+        return start to (start + length - 1L)
     }
 
     override fun lyrics(track: NeteaseTrack): Lyrics? {
@@ -393,6 +468,7 @@ object SoundCloudSource : MusicSourceApi {
         referer: String,
         maxBytes: Int,
         active: () -> Boolean = { true },
+        byteRange: Pair<Long, Long>? = null,
     ): ByteArray? {
         var current = URL(url)
         for (hop in 0 until 6) {
@@ -405,6 +481,9 @@ object SoundCloudSource : MusicSourceApi {
                 conn.setRequestProperty("User-Agent", UA)
                 conn.setRequestProperty("Referer", referer)
                 conn.setRequestProperty("Accept-Encoding", "identity")
+                if (byteRange != null) {
+                    conn.setRequestProperty("Range", "bytes=${byteRange.first}-${byteRange.second}")
+                }
                 val code = conn.responseCode
                 if (code in 300..399) {
                     val loc = conn.getHeaderField("Location") ?: return null
