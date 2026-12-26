@@ -11,7 +11,7 @@ internal class AacAudioDecoder(bytes: ByteArray) : AudioDecoder {
     private val asc: ByteArray
     private val frames: List<ByteArray>
     private val decoder: Decoder
-    private val sampleBuffer = SampleBuffer().apply { isBigEndian = false }
+    private val sampleBuffer = SampleBuffer()
     private var index = 0
     private var frameMs: Float
     private var syncReads = 0
@@ -23,8 +23,11 @@ internal class AacAudioDecoder(bytes: ByteArray) : AudioDecoder {
 
     private var decodedFrames = 0
     private var errorFrames = 0
+    private var zeroFrames = 0
+    private var seenSound = false
     private var firstErrorMsg = ""
     private var totalDecodeNanos = 0L
+    private var maxDecodeNanos = 0L
 
     init {
         val parsed = when {
@@ -54,7 +57,9 @@ internal class AacAudioDecoder(bytes: ByteArray) : AudioDecoder {
             val t0 = System.nanoTime()
             try {
                 decoder.decodeFrame(frame, sampleBuffer)
-                totalDecodeNanos += (System.nanoTime() - t0)
+                val dt = System.nanoTime() - t0
+                totalDecodeNanos += dt
+                if (dt > maxDecodeNanos) maxDecodeNanos = dt
                 decodedFrames++
             } catch (e: Exception) {
                 errorFrames++
@@ -85,14 +90,26 @@ internal class AacAudioDecoder(bytes: ByteArray) : AudioDecoder {
                 combined = combined.copyOf(combinedLen + sampleCount)
             }
             val dst = combined
+            var peak = 0
             if (sampleBuffer.isBigEndian) {
                 for (i in 0 until sampleCount) {
-                    dst[combinedLen + i] = (((raw[i * 2].toInt() and 0xFF) shl 8) or (raw[i * 2 + 1].toInt() and 0xFF)).toShort()
+                    val v = (((raw[i * 2].toInt() and 0xFF) shl 8) or (raw[i * 2 + 1].toInt() and 0xFF)).toShort()
+                    dst[combinedLen + i] = v
+                    val a = if (v < 0) -v.toInt() else v.toInt()
+                    if (a > peak) peak = a
                 }
             } else {
                 for (i in 0 until sampleCount) {
-                    dst[combinedLen + i] = ((raw[i * 2].toInt() and 0xFF) or ((raw[i * 2 + 1].toInt() and 0xFF) shl 8)).toShort()
+                    val v = ((raw[i * 2].toInt() and 0xFF) or ((raw[i * 2 + 1].toInt() and 0xFF) shl 8)).toShort()
+                    dst[combinedLen + i] = v
+                    val a = if (v < 0) -v.toInt() else v.toInt()
+                    if (a > peak) peak = a
                 }
+            }
+            if (peak > 8) {
+                seenSound = true
+            } else if (seenSound) {
+                zeroFrames++
             }
             combinedLen += sampleCount
             chunkCount++
@@ -116,7 +133,6 @@ internal class AacAudioDecoder(bytes: ByteArray) : AudioDecoder {
                     queue.put(chunk)
                 }
             } catch (_: InterruptedException) {
-                // Stopped on close()
             } catch (t: Throwable) {
                 DangoLogger.warn("AacAudioDecoder predecode stopped: {}", t.toString())
                 try { queue.offer(EOF_MARKER) } catch (_: Exception) {}
@@ -130,7 +146,6 @@ internal class AacAudioDecoder(bytes: ByteArray) : AudioDecoder {
 
     override fun read(): AudioDecoder.Frame? {
         if (closed) return null
-        // 2 lan doc dau chay truc tiep de Mp3Probe.decodable khong tao luong thua
         if (!predecodeStarted) {
             if (syncReads < 2) {
                 syncReads++
@@ -167,11 +182,18 @@ internal class AacAudioDecoder(bytes: ByteArray) : AudioDecoder {
         queue.clear()
         if (decodedFrames > 20) {
             val avgMs = (totalDecodeNanos / 1_000_000.0) / decodedFrames
+            val maxMs = maxDecodeNanos / 1_000_000.0
             DangoLogger.info(
-                "AacAudioDecoder stats: decoded={} errors={} avgMs={}",
-                decodedFrames,
-                errorFrames,
-                String.format(java.util.Locale.ROOT, "%.2f", avgMs),
+                "AacAudioDecoder stats [de.sfuhrm:jaad:0.8.7]: {}",
+                String.format(
+                    java.util.Locale.ROOT,
+                    "decoded=%d errors=%d zeroFrames=%d avgMs=%.2f maxMs=%.2f",
+                    decodedFrames,
+                    errorFrames,
+                    zeroFrames,
+                    avgMs,
+                    maxMs,
+                ),
             )
         }
     }

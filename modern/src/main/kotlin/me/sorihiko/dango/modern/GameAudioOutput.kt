@@ -96,7 +96,7 @@ class GameAudioOutput private constructor(
             AL10.alSourceQueueBuffers(source, buffer)
             queuedFrames.addLast(frames)
             // 刚开始或者断过流（数据没跟上）：音源停了就重新开始放
-            if (running && AL10.alGetSourcei(source, AL10.AL_SOURCE_STATE) != AL10.AL_PLAYING) AL10.alSourcePlay(source)
+            if (running && queuedFrames.size >= 3 && AL10.alGetSourcei(source, AL10.AL_SOURCE_STATE) != AL10.AL_PLAYING) AL10.alSourcePlay(source)
             check(AL10.alGetError() == AL10.AL_NO_ERROR) { "OpenAL playback error" }
         }
     }

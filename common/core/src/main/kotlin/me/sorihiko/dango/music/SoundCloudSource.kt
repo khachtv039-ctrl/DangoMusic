@@ -147,14 +147,17 @@ object SoundCloudSource : MusicSourceApi {
             if (protocol != "progressive" && protocol != "hls") continue
 
             val isMp3 = mime == "audio/mpeg" || (mime.startsWith("audio/mpeg") && !mime.contains("mpegurl"))
+            val isOpus = mime.contains("ogg") && mime.contains("opus")
             val isAac = mime.contains("audio/mp4") || mime.contains("mp4a") || mime.contains("aac")
-            if (!isMp3 && !isAac) continue
+            if (!isMp3 && !isOpus && !isAac) continue
 
             val priority = when {
                 isMp3 && protocol == "progressive" -> 0
                 isMp3 && protocol == "hls" -> 1
-                isAac && protocol == "progressive" -> 2
-                else -> 3
+                isOpus && protocol == "progressive" -> 2
+                isOpus && protocol == "hls" -> 3
+                isAac && protocol == "progressive" -> 4
+                else -> 5
             }
             out.add(Transcoding(url, protocol, mime, priority))
         }
@@ -169,10 +172,6 @@ object SoundCloudSource : MusicSourceApi {
     }
 
     internal fun loadAudio(track: NeteaseTrack, active: () -> Boolean): KugouMusicSource.LoadedAudio? {
-        tryLocalScCache(track.nativeId, active)?.let { cachedMp3 ->
-            DangoLogger.info("SoundCloud loaded {} from local MP3 cache: {} bytes", track.nativeId, cachedMp3.size)
-            return KugouMusicSource.LoadedAudio(NeteaseApi.SongUrl("http://127.0.0.1:8787/sc_cache?id=${track.nativeId}", false), cachedMp3)
-        }
         val meta = loadMeta(track.nativeId)
             ?: throw SourceAccessException("SoundCloud: Khong lay duoc thong tin bai hat.")
         if (!active()) throw java.util.concurrent.CancellationException()
@@ -192,18 +191,9 @@ object SoundCloudSource : MusicSourceApi {
                 downloadHlsAudio(resolvedUrl, active)
             }
             if (!active()) throw java.util.concurrent.CancellationException()
-            if (bytes != null && bytes.size >= 10_000) {
-                val rawKind = Mp3Probe.kind(bytes)
-                val finalBytes = if (rawKind == "mp4" || rawKind == "aac-ts" || rawKind == "aac-adts") {
-                    tryLocalAacToMp3(track.nativeId, bytes, active) ?: bytes
-                } else {
-                    bytes
-                }
-                if (Mp3Probe.decodable(finalBytes)) {
-                    val finalKind = Mp3Probe.kind(finalBytes)
-                    DangoLogger.info("SoundCloud loaded {} via {}: {} bytes ({})", track.nativeId, "${tr.protocol}/${tr.mimeType}", finalBytes.size, finalKind)
-                    return KugouMusicSource.LoadedAudio(NeteaseApi.SongUrl(resolvedUrl, false), finalBytes)
-                }
+            if (bytes != null && bytes.size >= 10_000 && Mp3Probe.decodable(bytes)) {
+                DangoLogger.info("SoundCloud loaded {} via {}: {} bytes ({})", track.nativeId, "${tr.protocol}/${tr.mimeType}", bytes.size, Mp3Probe.kind(bytes))
+                return KugouMusicSource.LoadedAudio(NeteaseApi.SongUrl(resolvedUrl, false), bytes)
             }
             val kind = bytes?.let { Mp3Probe.kind(it) } ?: "null"
             DangoLogger.warn("SoundCloud rejected stream {}: kind={} size={}", "${tr.protocol}/${tr.mimeType}", kind, bytes?.size ?: 0)
@@ -242,7 +232,6 @@ object SoundCloudSource : MusicSourceApi {
         val baseUrl = URL(m3u8Url)
         val lines = playlistText.lines().map { it.trim() }.filter { it.isNotEmpty() }
 
-        // Neu la master playlist (#EXT-X-STREAM-INF), chuyen tiep sang media playlist con
         for (i in lines.indices) {
             if (lines[i].startsWith("#EXT-X-STREAM-INF")) {
                 val next = lines.drop(i + 1).firstOrNull { !it.startsWith("#") }
@@ -548,71 +537,5 @@ object SoundCloudSource : MusicSourceApi {
             }
         }
         return null
-    }
-
-    private fun tryLocalScCache(trackId: String, active: () -> Boolean): ByteArray? {
-        if (!active()) throw java.util.concurrent.CancellationException()
-        val conn = URL("http://127.0.0.1:8787/sc_cache?id=${SourceHttp.enc(trackId)}").openConnection() as HttpURLConnection
-        return try {
-            conn.connectTimeout = 400
-            conn.readTimeout = 5000
-            conn.setRequestProperty("Accept-Encoding", "identity")
-            if (conn.responseCode != 200) return null
-            val bytes = conn.inputStream.use { input ->
-                val out = ByteArrayOutputStream()
-                val buf = ByteArray(32768)
-                while (true) {
-                    if (!active()) throw java.util.concurrent.CancellationException()
-                    val n = input.read(buf)
-                    if (n < 0) break
-                    if (out.size() + n > 64 * 1024 * 1024) return null
-                    out.write(buf, 0, n)
-                }
-                out.toByteArray()
-            }
-            if (bytes.size >= 10_000 && Mp3Probe.decodable(bytes)) bytes else null
-        } catch (e: java.util.concurrent.CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            null
-        } finally {
-            conn.disconnect()
-        }
-    }
-
-    private fun tryLocalAacToMp3(trackId: String, aacBytes: ByteArray, active: () -> Boolean): ByteArray? {
-        if (!active()) throw java.util.concurrent.CancellationException()
-        val conn = URL("http://127.0.0.1:8787/aac2mp3?id=${SourceHttp.enc(trackId)}").openConnection() as HttpURLConnection
-        return try {
-            conn.requestMethod = "POST"
-            conn.doOutput = true
-            conn.connectTimeout = 500
-            conn.readTimeout = 45000
-            conn.setFixedLengthStreamingMode(aacBytes.size)
-            conn.setRequestProperty("Content-Type", "application/octet-stream")
-            conn.setRequestProperty("Accept-Encoding", "identity")
-            conn.outputStream.use { it.write(aacBytes) }
-            if (!active()) throw java.util.concurrent.CancellationException()
-            if (conn.responseCode != 200) return null
-            val mp3 = conn.inputStream.use { input ->
-                val out = ByteArrayOutputStream()
-                val buf = ByteArray(32768)
-                while (true) {
-                    if (!active()) throw java.util.concurrent.CancellationException()
-                    val n = input.read(buf)
-                    if (n < 0) break
-                    if (out.size() + n > 64 * 1024 * 1024) return null
-                    out.write(buf, 0, n)
-                }
-                out.toByteArray()
-            }
-            if (mp3.size >= 10_000) mp3 else null
-        } catch (e: java.util.concurrent.CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            null
-        } finally {
-            conn.disconnect()
-        }
     }
 }

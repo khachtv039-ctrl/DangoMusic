@@ -48,7 +48,7 @@ internal interface AudioDecoder : Closeable {
             "mp4", "aac-ts", "aac-adts" -> AacAudioDecoder(bytes)
             "flac" -> Flac(bytes)
             "ogg-vorbis" -> Vorbis(bytes)
-            "ogg-opus" -> throw SourceAccessException("Ogg Opus audio is not supported yet.")
+            "ogg-opus" -> OggOpusDecoder(bytes)
             "ogg" -> throw SourceAccessException("Unrecognized Ogg audio encoding.")
             else -> Mp3(bytes)
         }

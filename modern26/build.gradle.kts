@@ -88,7 +88,6 @@ subprojects {
         "shade"(kotlin("stdlib"))
         "shade"("javazoom:jlayer:1.0.1")
         "shade"("org.jcraft:jorbis:0.0.17")
-        "shade"("org.jcodec:jcodec:0.2.5")
         "shade"("io.github.jaredmdobson:concentus:1.0.2")
         "shade"("com.google.zxing:core:3.3.3")
     }
@@ -120,7 +119,6 @@ subprojects {
         relocate("javazoom", "me.sorihiko.dango.shadow.javazoom")
         relocate("com.jcraft", "me.sorihiko.dango.shadow.jcraft")
         relocate("net.sourceforge.jaad", "me.sorihiko.dango.shadow.jaad")
-        relocate("org.jcodec", "me.sorihiko.dango.shadow.jcodec")
         relocate("io.github.jaredmdobson.concentus", "me.sorihiko.dango.shadow.concentus")
         relocate("com.google.zxing", "me.sorihiko.dango.shadow.zxing")
         exclude("module-info.class", "META-INF/versions/**", "META-INF/*.kotlin_module")
