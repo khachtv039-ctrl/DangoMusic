@@ -4,14 +4,27 @@ import me.sorihiko.dango.DangoLogger
 import net.sourceforge.jaad.aac.Decoder
 import net.sourceforge.jaad.aac.SampleBuffer
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.TimeUnit
 
 internal class AacAudioDecoder(bytes: ByteArray) : AudioDecoder {
     private val asc: ByteArray
     private val frames: List<ByteArray>
     private val decoder: Decoder
-    private val sampleBuffer = SampleBuffer()
+    private val sampleBuffer = SampleBuffer().apply { isBigEndian = false }
     private var index = 0
-    private var frameMs = 0f
+    private var frameMs: Float
+    private var syncReads = 0
+
+    @Volatile private var closed = false
+    private var predecodeStarted = false
+    private var predecodeThread: Thread? = null
+    private val queue = ArrayBlockingQueue<Any>(64)
+
+    private var decodedFrames = 0
+    private var errorFrames = 0
+    private var firstErrorMsg = ""
+    private var totalDecodeNanos = 0L
 
     init {
         val parsed = when {
@@ -22,55 +35,123 @@ internal class AacAudioDecoder(bytes: ByteArray) : AudioDecoder {
         asc = parsed.first
         frames = parsed.second
         if (frames.isEmpty()) throw IllegalStateException("No AAC audio frames found")
+        val estRate = sampleRateFromAsc(asc)
+        frameMs = 1024f * 1000f / estRate
         decoder = Decoder(asc)
     }
 
-    override fun read(): AudioDecoder.Frame? {
-        while (index < frames.size) {
+    private fun decodeNextChunk(): AudioDecoder.Frame? {
+        var rate = 0
+        var channels = 0
+        var chunkCount = 0
+        var combined: ShortArray? = null
+        var combinedLen = 0
+        val batchSize = 2
+
+        while (index < frames.size && chunkCount < batchSize && !closed) {
             val frame = frames[index++]
             if (frame.isEmpty()) continue
+            val t0 = System.nanoTime()
             try {
                 decoder.decodeFrame(frame, sampleBuffer)
-            } catch (_: Exception) {
+                totalDecodeNanos += (System.nanoTime() - t0)
+                decodedFrames++
+            } catch (e: Exception) {
+                errorFrames++
+                if (firstErrorMsg.isEmpty()) {
+                    firstErrorMsg = "${e.javaClass.simpleName}: ${e.message}"
+                    DangoLogger.warn("AacAudioDecoder frame {} error: {}", index - 1, firstErrorMsg)
+                }
                 continue
             }
             val raw = sampleBuffer.data ?: continue
             if (raw.size < 2) continue
-            val rate = sampleBuffer.sampleRate
-            val channels = sampleBuffer.channels
-            if (rate !in 8000..192000 || channels !in 1..2) continue
+            val r = sampleBuffer.sampleRate
+            val ch = sampleBuffer.channels
+            if (r !in 8000..192000 || ch !in 1..2) continue
+            if (rate == 0) {
+                rate = r
+                channels = ch
+                frameMs = (raw.size / 2) * 1000f / (r * ch)
+            } else if (r != rate || ch != channels) {
+                index--
+                break
+            }
+
             val sampleCount = raw.size / 2
-            val pcm = ShortArray(sampleCount)
+            if (combined == null) {
+                combined = ShortArray(sampleCount * batchSize)
+            } else if (combinedLen + sampleCount > combined.size) {
+                combined = combined.copyOf(combinedLen + sampleCount)
+            }
+            val dst = combined
             if (sampleBuffer.isBigEndian) {
                 for (i in 0 until sampleCount) {
-                    pcm[i] = (((raw[i * 2].toInt() and 0xFF) shl 8) or (raw[i * 2 + 1].toInt() and 0xFF)).toShort()
+                    dst[combinedLen + i] = (((raw[i * 2].toInt() and 0xFF) shl 8) or (raw[i * 2 + 1].toInt() and 0xFF)).toShort()
                 }
             } else {
                 for (i in 0 until sampleCount) {
-                    pcm[i] = ((raw[i * 2].toInt() and 0xFF) or ((raw[i * 2 + 1].toInt() and 0xFF) shl 8)).toShort()
+                    dst[combinedLen + i] = ((raw[i * 2].toInt() and 0xFF) or ((raw[i * 2 + 1].toInt() and 0xFF) shl 8)).toShort()
                 }
             }
-            if (frameMs <= 0f) {
-                frameMs = sampleCount * 1000f / (rate * channels)
+            combinedLen += sampleCount
+            chunkCount++
+        }
+
+        val out = combined ?: return null
+        if (combinedLen <= 0 || rate <= 0 || channels <= 0) return null
+        return AudioDecoder.Frame(out, combinedLen, rate, channels)
+    }
+
+    private fun startPredecode() {
+        predecodeStarted = true
+        val worker = Thread({
+            try {
+                while (!closed) {
+                    val chunk = decodeNextChunk()
+                    if (chunk == null) {
+                        queue.put(EOF_MARKER)
+                        break
+                    }
+                    queue.put(chunk)
+                }
+            } catch (_: InterruptedException) {
+                // Stopped on close()
+            } catch (t: Throwable) {
+                DangoLogger.warn("AacAudioDecoder predecode stopped: {}", t.toString())
+                try { queue.offer(EOF_MARKER) } catch (_: Exception) {}
             }
-            return AudioDecoder.Frame(pcm, sampleCount, rate, channels)
+        }, "Dango-AacPredecode")
+        worker.isDaemon = true
+        worker.priority = (Thread.NORM_PRIORITY + 1).coerceAtMost(Thread.MAX_PRIORITY)
+        predecodeThread = worker
+        worker.start()
+    }
+
+    override fun read(): AudioDecoder.Frame? {
+        if (closed) return null
+        // 2 lan doc dau chay truc tiep de Mp3Probe.decodable khong tao luong thua
+        if (!predecodeStarted) {
+            if (syncReads < 2) {
+                syncReads++
+                return decodeNextChunk()
+            }
+            startPredecode()
+        }
+        while (!closed) {
+            val item = try {
+                queue.poll(250, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                return null
+            } ?: continue
+            if (item === EOF_MARKER) return null
+            return item as AudioDecoder.Frame
         }
         return null
     }
 
     override fun skipTo(ms: Long, active: () -> Boolean): Float {
         if (ms <= 0L) return 0f
-        if (frameMs <= 0f) {
-            val probe = read() ?: return 0f
-            frameMs = probe.durationMs
-            if (frameMs >= ms) return frameMs
-            var skipped = frameMs
-            while (skipped + frameMs <= ms && index < frames.size && active()) {
-                index++
-                skipped += frameMs
-            }
-            return skipped
-        }
         var skipped = 0f
         while (skipped + frameMs <= ms && index < frames.size && active()) {
             index++
@@ -79,10 +160,31 @@ internal class AacAudioDecoder(bytes: ByteArray) : AudioDecoder {
         return skipped
     }
 
-    override fun close() {}
+    override fun close() {
+        if (closed) return
+        closed = true
+        predecodeThread?.interrupt()
+        queue.clear()
+        if (decodedFrames > 20) {
+            val avgMs = (totalDecodeNanos / 1_000_000.0) / decodedFrames
+            DangoLogger.info(
+                "AacAudioDecoder stats: decoded={} errors={} avgMs={}",
+                decodedFrames,
+                errorFrames,
+                String.format(java.util.Locale.ROOT, "%.2f", avgMs),
+            )
+        }
+    }
 
     companion object {
+        private val EOF_MARKER = Any()
         private val SAMPLE_RATES = intArrayOf(96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350)
+
+        private fun sampleRateFromAsc(asc: ByteArray): Int {
+            if (asc.size < 2) return 44100
+            val freqIdx = ((asc[0].toInt() and 0x07) shl 1) or ((asc[1].toInt() and 0x80) ushr 7)
+            return if (freqIdx in SAMPLE_RATES.indices) SAMPLE_RATES[freqIdx] else 44100
+        }
 
         fun isMp4(b: ByteArray): Boolean =
             b.size >= 8 && b[4].toInt() == 'f'.code && b[5].toInt() == 't'.code && b[6].toInt() == 'y'.code && b[7].toInt() == 'p'.code
@@ -91,7 +193,7 @@ internal class AacAudioDecoder(bytes: ByteArray) : AudioDecoder {
             b.size >= 376 && (b[0].toInt() and 0xFF) == 0x47 && (b[188].toInt() and 0xFF) == 0x47
 
         fun isAdts(b: ByteArray): Boolean {
-            var pos = skipLeadingId3(b, 0)
+            val pos = skipLeadingId3(b, 0)
             return isAdtsFrameAt(b, pos)
         }
 
@@ -234,7 +336,7 @@ internal class AacAudioDecoder(bytes: ByteArray) : AudioDecoder {
             var chunkOffsets: LongArray? = null
             var stscEntries: List<Triple<Int, Int, Int>>? = null
 
-            val frames = ArrayList<ByteArray>(4096)
+            val frames = ArrayList<ByteArray>(8192)
             var pendingSizes: IntArray? = null
             var pendingMoofStart = -1
             var pendingDataOffset: Int? = null
@@ -260,9 +362,7 @@ internal class AacAudioDecoder(bytes: ByteArray) : AudioDecoder {
                         "mp4a" -> {
                             val childStart = payload + 28
                             if (childStart < boxEnd) walkMoov(childStart, boxEnd)
-                            if (asc == null) {
-                                asc = scanEsdsInRange(b, payload, boxEnd)
-                            }
+                            if (asc == null) asc = scanEsdsInRange(b, payload, boxEnd)
                         }
                         "esds" -> if (asc == null && payload + 4 < boxEnd) {
                             asc = extractAscFromEsds(b, payload + 4, boxEnd)
@@ -442,7 +542,6 @@ internal class AacAudioDecoder(bytes: ByteArray) : AudioDecoder {
                 pos = boxEnd
             }
 
-            // Fallback cho file M4A thong thuong (khong phan manh moof/mdat)
             if (frames.isEmpty() && stszSizes != null && chunkOffsets != null && stscEntries != null) {
                 val sizes = stszSizes!!
                 val offsets = chunkOffsets!!
@@ -466,9 +565,6 @@ internal class AacAudioDecoder(bytes: ByteArray) : AudioDecoder {
                 }
             }
 
-            if (asc == null) {
-                DangoLogger.warn("AacAudioDecoder: esds AudioSpecificConfig not found, using default 44.1kHz stereo")
-            }
             return (asc ?: byteArrayOf(0x12, 0x10)) to frames
         }
 
@@ -510,15 +606,9 @@ internal class AacAudioDecoder(bytes: ByteArray) : AudioDecoder {
                         if ((flags and 0x40) != 0 && p < end) p += 1 + (b[p].toInt() and 0xFF)
                         if ((flags and 0x20) != 0) p += 2
                     }
-                    0x04 -> {
-                        p += 13
-                    }
-                    0x05 -> {
-                        return b.copyOfRange(p, p + descLen)
-                    }
-                    else -> {
-                        p += descLen
-                    }
+                    0x04 -> p += 13
+                    0x05 -> return b.copyOfRange(p, p + descLen)
+                    else -> p += descLen
                 }
             }
             return null

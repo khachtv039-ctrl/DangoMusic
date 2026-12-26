@@ -277,9 +277,32 @@ object SoundCloudSource : MusicSourceApi {
             isFmp4 = AacAudioDecoder.isMp4(initBytes)
         }
 
-        for ((idx, pair) in segments.withIndex()) {
-            if (!active()) throw java.util.concurrent.CancellationException()
-            val seg = httpGetBytes(pair.first, REFERER, 8 * 1024 * 1024, active, pair.second) ?: return null
+        val downloaded = arrayOfNulls<ByteArray>(segments.size)
+        val failed = java.util.concurrent.atomic.AtomicBoolean(false)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(4)
+        try {
+            val futures = segments.mapIndexed { idx, pair ->
+                pool.submit {
+                    if (failed.get() || !active()) return@submit
+                    val seg = try {
+                        httpGetBytes(pair.first, REFERER, 8 * 1024 * 1024, active, pair.second)
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (seg == null) failed.set(true) else downloaded[idx] = seg
+                }
+            }
+            for (f in futures) {
+                if (!active()) throw java.util.concurrent.CancellationException()
+                try { f.get() } catch (_: Exception) { failed.set(true) }
+            }
+        } finally {
+            pool.shutdownNow()
+        }
+        if (failed.get()) return null
+
+        for (idx in downloaded.indices) {
+            val seg = downloaded[idx] ?: return null
             if (idx == 0 && !isFmp4 && AacAudioDecoder.isMp4(seg)) isFmp4 = true
             var offset = 0
             if (!isFmp4 && idx > 0 && seg.size >= 10 && seg[0].toInt() == 'I'.code && seg[1].toInt() == 'D'.code && seg[2].toInt() == '3'.code) {
