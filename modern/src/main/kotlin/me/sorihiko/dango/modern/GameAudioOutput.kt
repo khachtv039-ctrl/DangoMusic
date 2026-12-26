@@ -183,7 +183,7 @@ class GameAudioOutput private constructor(
     }
 
     companion object {
-        private const val BUFFERS = 5
+        private const val BUFFERS = 12
 
         /** 游戏的声音系统开着就能用；没开（声音设备打不开等）返回 null */
         fun open(sampleRate: Int, channels: Int): GameAudioOutput? {
